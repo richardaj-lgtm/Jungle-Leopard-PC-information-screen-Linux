@@ -68,7 +68,9 @@ Use the exact names `jlscreen sensors` prints for `cpu_temp` and `fans`.
 
 **No GPU.** NVIDIA needs the proprietary driver (`nvidia-smi` must work). AMD cards are read directly from `amdgpu`. If you have both a discrete card and the Ryzen iGPU, the card with the most VRAM is used.
 
-**Screen stays blank.** Check the log with `journalctl -u jlscreen -f`. Run `jlscreen -v info` to see the firmware version and raw traffic. Firmware older than 2.8 takes plain JPEG frames and newer firmware wraps them. `auto` picks the right one from the version the screen reports, and `protocol = raw` / `envelope` forces it.
+**Screen goes black and the log shows `Write timeout`.** The screen's own firmware has locked up and stopped accepting data. The usual cause is Ubuntu's ModemManager probing it as if it were a mobile modem. The installer's udev rule stops that, so re-run `sudo ./install.sh` if you installed an early copy. If you have no mobile broadband dongle, you can also remove ModemManager with `sudo apt remove modemmanager`. From version 1.1 the service resets the screen's USB connection automatically when this happens. If the firmware is too far gone for that, unplug the screen for 10 seconds (or, if it's wired inside the case, switch the PC off at the wall), because only a power cut restarts its chip.
+
+**Screen stays blank.** Check the log with `journalctl -u jlscreen -f`. Run `jlscreen -v info` to see the firmware version and raw traffic. Firmware older than 2.8 takes plain JPEG frames and newer firmware wraps them. `auto` picks the right one from the version the screen reports. If the screen doesn't answer, the service uses the format that worked last time. `protocol = raw` / `envelope` forces it.
 
 ## Other commands
 

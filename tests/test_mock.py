@@ -69,3 +69,26 @@ assert f == bytes([0x55, 0xAA, 0x08, 0x00, 0x03, 0x32, 0x3C, 0x01]), f.hex()
 run_case("2.2", "raw")
 run_case("3.1.2", "envelope")
 print("all tests passed")
+
+
+def silent_case(remembered):
+    """Screen that never answers getInfo: the last good protocol must be reused."""
+    jl.save_state({"protocol": remembered, "version": "3.1.2"})
+    master, slave = pty.openpty()
+    tty.setraw(slave)
+    stop = threading.Event()
+    threading.Thread(target=lambda: [os.read(master, 65536) for _ in iter(stop.is_set, True)],
+                     daemon=True).start()
+    scr = jl.JLScreen(os.ttyname(slave))
+    stop.set()
+    assert scr.protocol == remembered, scr.protocol
+    assert "remembered" in scr.info["version"], scr.info
+    assert jl.usb_reset(os.ttyname(slave)) is False  # a pty is not USB: must fail quietly
+    scr.close()
+    print(f"silent screen: reused remembered protocol {scr.protocol} OK")
+
+
+if os.access(os.path.dirname(jl.STATE_FILE) or "/", os.W_OK) or os.geteuid() == 0:
+    silent_case("envelope")
+    silent_case("raw")
+    print("silent-screen tests passed")

@@ -21,6 +21,7 @@ vendor's Windows application.
 """
 
 import argparse
+import fcntl
 import configparser
 import json
 import math
@@ -48,7 +49,7 @@ try:
 except ImportError:
     serial = None  # only needed when talking to the screen
 
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 
 JL_VID = 0x33C3
 BAUD = 2_000_000
@@ -63,6 +64,10 @@ EOI_TERMINATOR = b"\xFF\xD9\xFF\xD9"
 PIPELINE_RESET = b"\xFF\xD9\xFF\xD9\x00\x00\x00\x00"
 
 PANEL_W, PANEL_H = 1920, 462
+
+# Where the service remembers the last firmware answer (systemd StateDirectory)
+STATE_FILE = "/var/lib/jlscreen/state.json"
+USBDEVFS_RESET = 0x5514  # _IO('U', 20)
 
 DEFAULT_CONFIG = """
 [display]
@@ -153,6 +158,45 @@ def find_port():
     return acm[0] if len(acm) == 1 else None
 
 
+def load_state():
+    try:
+        with open(STATE_FILE) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def save_state(d):
+    try:
+        os.makedirs(os.path.dirname(STATE_FILE), exist_ok=True)
+        with open(STATE_FILE, "w") as f:
+            json.dump(d, f)
+    except OSError:
+        pass  # not root (CLI use) - nothing to remember
+
+
+def usb_reset(port):
+    """Reset the screen's USB connection (needs root). Returns True if a reset was sent."""
+    try:
+        dev = os.path.realpath(f"/sys/class/tty/{os.path.basename(os.path.realpath(port))}/device")
+    except OSError:
+        return False
+    while dev and dev != "/":
+        bus, num = read_file(dev + "/busnum"), read_file(dev + "/devnum")
+        if bus and num:
+            try:
+                fd = os.open(f"/dev/bus/usb/{int(bus):03d}/{int(num):03d}", os.O_WRONLY)
+                try:
+                    fcntl.ioctl(fd, USBDEVFS_RESET, 0)
+                finally:
+                    os.close(fd)
+                return True
+            except OSError:
+                return False
+        dev = os.path.dirname(dev)
+    return False
+
+
 class JLScreen:
     def __init__(self, port, protocol="auto", verbose=False):
         if serial is None:
@@ -166,13 +210,30 @@ class JLScreen:
         except (OSError, serial.SerialException):
             pass
         time.sleep(0.2)
+        # End any picture left half-sent by a previous run, so the screen is
+        # listening for commands again before we ask it anything.
+        self.ser.write(EOI_TERMINATOR)
+        self.ser.flush()
+        time.sleep(0.1)
         self.ser.reset_input_buffer()
-        self.info = self.get_info() or {}
+        info = None
+        for _ in range(3):
+            info = self.get_info(timeout=2.0)
+            if info:
+                break
+        self.info = info or {}
         self.version = parse_version(self.info.get("version"))
-        if protocol == "auto":
-            self.protocol = "envelope" if self.version and self.version >= (2, 8) else "raw"
-        else:
+        state = load_state()
+        if protocol != "auto":
             self.protocol = protocol
+        elif self.version:
+            self.protocol = "envelope" if self.version >= (2, 8) else "raw"
+            save_state({"protocol": self.protocol, "version": self.info.get("version")})
+        else:
+            # No answer: use what worked last time rather than guessing
+            self.protocol = state.get("protocol", "raw")
+            self.info.setdefault("version", (state.get("version") or "?") + " (remembered)"
+                                 if state.get("version") else "?")
         if self.protocol == "envelope":
             self.ser.write(PIPELINE_RESET)
             time.sleep(0.2)
@@ -1024,10 +1085,14 @@ def cmd_run(cfg, args):
     bright = cfg.getint("display", "brightness", fallback=80)
     sensors = Sensors(cfg)
     scr = None
+    port = None
+    failures = 0
     while RUNNING:
         try:
             if scr is None:
-                scr = open_screen(cfg, args)
+                port = resolve_port(cfg, args)
+                scr = JLScreen(port, args.protocol or cfg.get("display", "protocol", fallback="auto"),
+                               args.verbose)
                 scr.set_brightness(bright)
                 print(f"jlscreen: connected on {scr.port_name}, firmware "
                       f"{scr.info.get('version', '?')}, protocol {scr.protocol}", flush=True)
@@ -1035,6 +1100,7 @@ def cmd_run(cfg, args):
             st = demo_stats(t0) if args.demo else sensors.collect()
             frame = encode_jpeg(rotate_for_panel(render(st, title), rot), quality, max_kb)
             scr.send_jpeg(frame)
+            failures = 0
             # keep the live link alive between frames if the interval is long
             while RUNNING and time.time() - t0 < interval:
                 left = interval - (time.time() - t0)
@@ -1044,7 +1110,8 @@ def cmd_run(cfg, args):
         except SystemExit as e:
             print(f"jlscreen: {e}", file=sys.stderr, flush=True)
             time.sleep(5)
-        except (OSError, Exception) as e:  # unplugged, suspended, etc.
+        except (OSError, Exception) as e:  # unplugged, suspended, locked up, etc.
+            failures += 1
             print(f"jlscreen: link error ({e}); retrying in 3 s", file=sys.stderr, flush=True)
             if scr:
                 try:
@@ -1052,6 +1119,16 @@ def cmd_run(cfg, args):
                 except Exception:
                     pass
             scr = None
+            # A write timeout means the screen has stopped taking data: reset its USB link
+            timed_out = serial is not None and isinstance(e, serial.SerialTimeoutException)
+            if port and (timed_out or failures % 3 == 0):
+                if usb_reset(port):
+                    print("jlscreen: screen not responding - USB connection reset", file=sys.stderr, flush=True)
+                    time.sleep(3)
+            if failures == 10:
+                print("jlscreen: screen still not responding. Unplug it for 10 s (or switch the PC "
+                      "off at the wall if it is wired inside the case) to restart it.",
+                      file=sys.stderr, flush=True)
             time.sleep(3)
     if scr:
         scr.close()

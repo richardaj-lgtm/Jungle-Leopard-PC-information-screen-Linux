@@ -7,6 +7,8 @@ Type=simple
 ExecStart=/usr/bin/python3 /opt/jlscreen/jlscreen.py run
 Restart=always
 RestartSec=5
+# Remembers the screen's firmware version between runs (/var/lib/jlscreen)
+StateDirectory=jlscreen
 # Runs as root so it can read CPU package power (RAPL) and the GPU.
 # Locked down otherwise: no writes outside /dev, no home directories.
 NoNewPrivileges=yes
